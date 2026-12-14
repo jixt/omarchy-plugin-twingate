@@ -508,21 +508,32 @@ BarWidget {
   // "" when no removal is in flight, otherwise the email being removed.
   property string removingAccount: ""
   property string removeError: ""
+  // Which mode the in-flight removal is using, so the panel only points the
+  // user at a terminal when one is actually involved.
+  property bool removingViaPkexec: false
+  // Whether the account being removed is the signed-in one; only then does
+  // the identity change (and the faster signed-out probe path) apply.
+  property bool removingCurrentAccount: false
   property bool addingAccount: false
 
   // There is no `account delete` — removing an account locally is `account
   // logout`, which clears tokens on this device only. Confirmation-gated
   // the same way switchAccount() is (twingate prompts "Are you sure? [y/N]"
-  // before logging out).
+  // before logging out). Logout also stops the service through twingate's
+  // internal `sudo`, which has no TTY when this runs headless — so it
+  // follows the same pkexec/terminal choice as switching instead of running
+  // as a capped headless Process.
   function removeAccount(email) {
     if (root.removingAccount !== "" || root.switchingAccount || !root.isSafeCliToken(email)) return
     root.removingAccount = email
+    root.removingViaPkexec = !root.useTerminalForPrivilegedActions
+    root.removingCurrentAccount = email === root.accountEmail
     root.removeError = ""
     // Same staleness risk as switchAccount(): removing the *current* account
     // changes (or clears) the active identity, so its resources/favorites
     // are about to be wrong — hide them immediately instead of leaving them
     // on screen until logout finishes and the next probe replaces them.
-    if (email === root.accountEmail) {
+    if (root.removingCurrentAccount) {
       root.resourcesSettling = true
       root.resourcesSettlingFinalAttempt = false
       root.resources = []
@@ -532,10 +543,29 @@ BarWidget {
       root.lastGoodKubeResources = []
       root.lastGoodBackgroundResources = []
     }
-    logoutProcess.command = Parsing.buildCappedTwingateCommand(
-      ["account", "logout", "--", email], root.maxOutputBytes, root.maxStderrBytes, root.actionTimeoutMs / 1000)
-    logoutProcess.running = true
-    logoutTimeout.restart()
+
+    if (root.removingViaPkexec) {
+      // PolicyKit elevates the whole invocation, so twingate's internal sudo
+      // becomes a no-op. Its "Are you sure? [y/N]" prompt is answered on
+      // stdin exactly like pkexecSwitchProcess. Bare argv, no wrapper: the
+      // polkit dialog names argv[1].
+      pkexecRemoveProcess.command = ["pkexec", "/usr/bin/twingate", "account", "logout", "--", email]
+      pkexecRemoveProcess.running = true
+      removeGuidanceTimer.restart()
+    } else {
+      // execDetached gives no exit code; completion is detected by the
+      // account list no longer containing this email (removePollTimer), with
+      // removeGuidanceTimer as the give-up bound.
+      Quickshell.execDetached([
+        "setsid", "uwsm-app", "--",
+        "xdg-terminal-exec", "--app-id=org.omarchy.terminal", "--title=Twingate",
+        "bash", "-c",
+        "printf 'y\\n' | twingate account logout -- \"$1\"; ec=$?; if [ \"$ec\" -ne 0 ]; then echo; echo 'Log out failed. Press Enter to close.'; read; fi",
+        "twingate-account-logout",
+        email
+      ])
+      removeGuidanceTimer.restart()
+    }
   }
 
   // `account add` prompts on stdin from its very first step (confirm/change
@@ -603,6 +633,15 @@ BarWidget {
             }
           }
         } else if (result && !root.isSettlingGap()) {
+          // A pending terminal-mode removal of the current account lands here:
+          // no signed-in email means it is gone.
+          if (root.removingAccount !== "" && root.removingCurrentAccount) {
+            root.removingAccount = ""
+            root.removingViaPkexec = false
+            root.removingCurrentAccount = false
+            root.removeError = ""
+            removeGuidanceTimer.stop()
+          }
           // Not oversized, not mid-restart — genuinely signed out. Clear
           // resources/favorites-backing data too, same as switchAccount()/
           // removeAccount(), so nothing from the old identity lingers on
@@ -625,8 +664,11 @@ BarWidget {
     id: accountListProbe
     property var rows: []
     property int linesSeen: 0
+    // True when this run was cut short by its timeout, so an empty or partial
+    // list must not be mistaken for "the account is gone".
+    property bool interrupted: false
     command: Parsing.buildCappedTwingateCommand(["account", "list", "-d"], root.maxAccountListBytes, root.maxStderrBytes, root.probeTimeoutMs / 1000)
-    onStarted: { rows = []; linesSeen = 0; accountListTimeout.restart() }
+    onStarted: { rows = []; linesSeen = 0; interrupted = false; accountListTimeout.restart() }
     stdout: SplitParser {
       // Consumer-side cap: stop accepting rows (and stop the process) once
       // either the row cap or a generous total-line ceiling is hit. The
@@ -651,16 +693,43 @@ BarWidget {
         root.accounts = rows
         root.clearSnapshot()
       }
+      // Terminal-mode removal has no exit code: the account vanishing from a
+      // cleanly-read list is the success signal. A run cut short by its
+      // timeout proves nothing, so it is skipped.
+      if (root.removingAccount !== "" && !root.removingViaPkexec && !accountListProbe.interrupted) {
+        var remaining = false
+        for (var i = 0; i < rows.length; i++) {
+          if (rows[i].email === root.removingAccount) { remaining = true; break }
+        }
+        if (!remaining) {
+          root.removingAccount = ""
+          root.removingViaPkexec = false
+          root.removingCurrentAccount = false
+          root.removeError = ""
+          removeGuidanceTimer.stop()
+          root.resourcesSettling = true
+          root.refreshStatus()
+          root.refreshAccount()
+          root.refreshResources()
+          root.scheduleSettledRefresh()
+        }
+      }
     }
   }
 
+  // Tracked (unlike the terminal path): pkexec needs no TTY, so its real
+  // exit code reports success/failure/cancel immediately. The identity change
+  // itself is still confirmed by the probes, since the CLI returning doesn't
+  // mean the daemon has finished restarting.
   Process {
-    id: logoutProcess
+    id: pkexecRemoveProcess
     stdinEnabled: true
     onStarted: write("y\n")
     onExited: function(exitCode) {
-      logoutTimeout.stop()
+      removeGuidanceTimer.stop()
       root.removingAccount = ""
+      root.removingViaPkexec = false
+      root.removingCurrentAccount = false
       root.removeError = exitCode !== 0 ? "Log out failed" : ""
       // Removing the current account can change which account is active
       // (or leave none at all) — same full refresh dance as switchAccount().
@@ -851,7 +920,12 @@ BarWidget {
     id: accountListTimeout
     interval: root.probeTimeoutMs
     repeat: false
-    onTriggered: if (accountListProbe.running) accountListProbe.running = false
+    onTriggered: {
+      if (accountListProbe.running) {
+        accountListProbe.interrupted = true
+        accountListProbe.running = false
+      }
+    }
   }
 
   Timer {
@@ -895,13 +969,31 @@ BarWidget {
     onTriggered: root.switchingToEmail = ""
   }
 
+  // Terminal-mode removal: execDetached gives no exit code, so poll the
+  // account list while a removal is pending; the list probe clears the state
+  // once the account disappears.
   Timer {
-    id: logoutTimeout
-    interval: root.actionTimeoutMs
+    id: removePollTimer
+    interval: 4000
+    repeat: true
+    running: root.removingAccount !== "" && !root.removingViaPkexec
+    onTriggered: root.refreshAccounts()
+  }
+
+  // Backstop for both modes, matching switchGuidanceTimer: long enough to
+  // answer a sudo prompt without leaving the row stuck forever. In pkexec
+  // mode the process normally exits well before this; here it only stops a
+  // hung pkexec.
+  Timer {
+    id: removeGuidanceTimer
+    interval: 90000
     repeat: false
     onTriggered: {
-      if (logoutProcess.running) logoutProcess.running = false
+      if (pkexecRemoveProcess.running) pkexecRemoveProcess.running = false
+      if (root.removingAccount === "") return
       root.removingAccount = ""
+      root.removingViaPkexec = false
+      root.removingCurrentAccount = false
       root.removeError = "Log out timed out"
     }
   }
