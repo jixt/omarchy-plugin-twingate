@@ -268,6 +268,7 @@ Panel {
 
   readonly property string removingAccount: hostWidget ? hostWidget.removingAccount : ""
   readonly property string removeError: hostWidget ? hostWidget.removeError : ""
+  readonly property bool removingViaPkexec: hostWidget ? hostWidget.removingViaPkexec : false
   readonly property bool addingAccount: hostWidget ? hostWidget.addingAccount : false
 
   function removeAccount(email) {
@@ -951,11 +952,12 @@ Panel {
         Text {
           textFormat: Text.PlainText
           // addingAccount always uses a terminal (account add isn't part of
-          // the pkexec/terminal toggle); switch/toggle only show this for
-          // whichever attempts are actually running in a terminal.
+          // the pkexec/terminal toggle); switch/toggle/remove only show this
+          // for whichever attempts are actually running in a terminal.
           visible: root.addingAccount
             || (root.switchingAccount && !root.switchingViaPkexec)
             || (root.togglingConnection && !root.togglingViaPkexec)
+            || (root.removingAccount !== "" && !root.removingViaPkexec)
           width: parent.width
           text: "Continue in the terminal window…"
           color: root.dim
